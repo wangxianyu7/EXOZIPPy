@@ -19,7 +19,7 @@ from exozippy.outputs.texutils import latex_escape
 from .. import ltt
 from ..orbit import physics as orbit_physics
 from ..orbit.bodies import planet_membership
-from . import physics, ramp, spline
+from . import epoch, physics, ramp, spline
 
 
 class Transit(Instrument):
@@ -79,6 +79,7 @@ class Transit(Instrument):
         self.fittdeltav = [
             c.get("tdeltav", False) or False for c in self.config
         ]
+        self._load_epoch_ttv_config()
         self._load_spline_config()
         self._load_dilution_config()
         self._load_ramp_config()
@@ -87,6 +88,51 @@ class Transit(Instrument):
     # systematic error on each star's SED-predicted band flux, propagated to
     # the floor on the SED's dilution prediction.
     DEFAULT_SEDDEBLEND_FLOOR = 0.02
+
+    def _load_epoch_ttv_config(self):
+        """Read the per-file ``ttv_epochs:`` / ``ttv_window:`` keys.
+
+        ``ttv_epochs`` opts an UN-CUT light curve into epoch-indexed TTV:
+        one offset per observed transit, found by the drifting-ephemeris
+        walk in ``epoch.py`` (see epoch_ttv.md for why GP noise modeling
+        needs this over cutting the curve into per-transit files).  Like
+        ``ttv:`` the value is a planet name or true; unlike ``ttv:`` the
+        two keys are mutually exclusive on one file -- a file cannot
+        carry both a whole-file shift and per-epoch shifts of the same
+        clock.  ``ttv_window`` is the half-width (days) of each transit's
+        window, default ``epoch.DEFAULT_WINDOW``.
+        """
+        self.fit_epoch_ttv = []
+        self.epoch_window = []
+        for i, c in enumerate(self.config):
+            label = f"[{self.prefix}[{self.names[i]}]]"
+            on = c.get("ttv_epochs", False) or False
+            if on and (c.get("ttv", False) or False):
+                raise ValueError(
+                    f"{label} ttv: and ttv_epochs: are mutually "
+                    f"exclusive on one file -- a whole-file shift and "
+                    f"per-epoch shifts of the same clock cannot coexist."
+                )
+            win = c.get("ttv_window", epoch.DEFAULT_WINDOW)
+            if (
+                isinstance(win, (bool, np.bool_))
+                or not isinstance(
+                    win, (int, float, np.integer, np.floating)
+                )
+                or not np.isfinite(win)
+                or win <= 0
+            ):
+                raise ValueError(
+                    f"{label} ttv_window must be a positive half-width "
+                    f"in days; got {win!r}."
+                )
+            if "ttv_window" in c and not on:
+                logger.warning(
+                    "%s ttv_window without ttv_epochs: does nothing.",
+                    label,
+                )
+            self.fit_epoch_ttv.append(on)
+            self.epoch_window.append(float(win))
 
     def _load_dilution_config(self):
         """Read the per-file ``fitdilute:`` / ``seddeblend:`` /
@@ -455,6 +501,41 @@ class Transit(Instrument):
                     "linear-ephemeris penalty ties it to the global "
                     "tc/period, so only deviations from a straight "
                     "line are free."
+                ),
+            },
+            {
+                "key": "ttv_epochs",
+                "kind": "option",
+                "accepts": [True, False],
+                "required": False,
+                "doc": (
+                    "Epoch-indexed TTV on an UN-CUT light curve: one "
+                    "timing offset (days) per transit observed in this "
+                    "file, found at build time by walking a drifting "
+                    "ephemeris from the seed tc/period (so a day-level "
+                    "O-C stays inside the window). true or a planet "
+                    "NAME as for ttv; mutually exclusive with ttv: on "
+                    "the same file. Each planet's offsets apply to that "
+                    "planet's clock only, so overlapping transits of "
+                    "two planets stay independent -- and the file keeps "
+                    "ONE likelihood and ONE GP, which is the point "
+                    "(cutting the curve into per-transit files breaks "
+                    "GP noise modeling; see epoch_ttv.md). Elements are "
+                    "spelled transit.<name>.epoch_ttv_<k> and seeded "
+                    "from the measured dip centers."
+                ),
+            },
+            {
+                "key": "ttv_window",
+                "kind": "option",
+                "accepts": None,
+                "required": False,
+                "doc": (
+                    "Half-width (days) of each transit's window for "
+                    "ttv_epochs (default 0.5): points inside belong to "
+                    "that epoch's clock, points outside any window are "
+                    "never shifted. Must be below half of every "
+                    "attributed planet's period."
                 ),
             },
             {
@@ -989,6 +1070,9 @@ class Transit(Instrument):
                     )
             self.manifest[name] = pin_unselected(self.n_elements, selected)
 
+        if any(self.fit_epoch_ttv):
+            self._register_epoch_ttv(system, planet_names)
+
         # Limb darkening comes from the Band component; map each
         # instrument (and each observation) to its band. A transit model
         # cannot be computed without LD, so a missing/unknown band
@@ -1046,6 +1130,167 @@ class Transit(Instrument):
                 },
             )
             self._hint_ramp()
+
+    def _register_epoch_ttv(self, system, planet_names):
+        """Stage 3 for ``ttv_epochs:``: find each file's transits and
+        declare one ``epoch_ttv`` element per (file, planet, transit).
+
+        The transit set is found by the drifting-ephemeris walk
+        (``epoch.assign_epochs``) on the seed ephemeris -- fixed at build
+        time exactly as EXOFASTv2 fixes ``ss.epochs``, and as the
+        per-file penalty fixes its integer epochs.  Each element's seed
+        initval is the measured dip center minus the linear prediction,
+        so a day-level O-C starts in the right basin without a params
+        file.  The vector is element-owned by its file like
+        detrend_coeffs (spelled ``transit.<file>.epoch_ttv_<k>``);
+        ``element_epochs``/``element_planets`` feed the linear-ephemeris
+        penalty and the per-planet time shift in ``_lc_model``.
+        """
+        planets = system.planet
+        bad = sorted(
+            {
+                v
+                for v in self.fit_epoch_ttv
+                if v and v is not True and v not in planet_names
+            }
+        )
+        if bad:
+            raise ValueError(
+                f"[{self.prefix}] ttv_epochs: value(s) {bad} name no "
+                f"planet block; use true (every planet) or one of "
+                f"{planet_names}."
+            )
+        seed = system.orbit.timing_seed
+        elements = []  # (file_i, p_idx, epoch_n, center, seed_offset)
+        for i, fam in enumerate(self.fit_epoch_ttv):
+            if not fam:
+                continue
+            fam_planets = [
+                p
+                for p, nm in enumerate(planet_names)
+                if fam is True or fam == nm
+            ]
+            t_i = np.asarray(self.dataset_times(i), dtype=float)
+            f_i = np.asarray(self.flux[self.rows(i)], dtype=float)
+            for p_idx in fam_planets:
+                o = int(planets.orbit_map[p_idx])
+                per0 = float(seed.period[o])
+                if self.epoch_window[i] >= 0.5 * per0:
+                    raise ValueError(
+                        f"[{self.prefix} {self.names[i]}] ttv_window "
+                        f"({self.epoch_window[i]} d) must be below half "
+                        f"of planet '{planet_names[p_idx]}'s period "
+                        f"({per0} d): consecutive windows would overlap."
+                    )
+                found = epoch.assign_epochs(
+                    t_i,
+                    f_i,
+                    float(seed.tc[o]),
+                    per0,
+                    window=self.epoch_window[i],
+                )
+                logger.info(
+                    "%s ttv_epochs: %d transits of planet '%s' found "
+                    "(drifting-ephemeris walk, window +-%g d).",
+                    self.log_tag(i),
+                    len(found),
+                    planet_names[p_idx],
+                    self.epoch_window[i],
+                )
+                for n, center, off in found:
+                    elements.append((i, p_idx, n, center, off))
+        for p_idx, pname in enumerate(planet_names):
+            fam = [e for e in elements if e[1] == p_idx]
+            if fam and len(fam) < 3:
+                raise ValueError(
+                    f"[{self.prefix}] ttv_epochs: planet '{pname}' has "
+                    f"{len(fam)} detected transit(s), but the "
+                    f"linear-ephemeris penalty needs at least 3 to be "
+                    f"identifiable against the global ephemeris."
+                )
+        if not elements:
+            raise ValueError(
+                f"[{self.prefix}] ttv_epochs: no transit detected in any "
+                f"opted-in file -- check the seed ephemeris and "
+                f"ttv_window."
+            )
+        elements.sort()
+        self._epoch_elements = elements
+        # p_idx -> {file_i: (centers, element indices)} for the
+        # window-membership maps _lc_model builds for any time axis.
+        self._epoch_windows_by_planet = {}
+        for k, (i, p_idx, _n, center, _off) in enumerate(elements):
+            self._epoch_windows_by_planet.setdefault(p_idx, {}).setdefault(
+                i, []
+            ).append((center, k))
+        self.manifest["epoch_ttv"] = merge_overrides(
+            {
+                "shape": (len(elements),),
+                "element_owners": [
+                    self.names[i] for (i, *_r) in elements
+                ],
+            },
+            {"initval": [off for (*_r, off) in elements]},
+        )
+
+    def _epoch_shift_tensor(self, t, inst_map, n_planets):
+        """Per-point, per-planet ``epoch_ttv`` shift for any time axis.
+
+        ``t`` is a TENSOR ``(N,)`` -- the data graph's constant times or
+        the plotters' symbolic grid input -- so the window-membership
+        lookup (``epoch.window_map``'s nearest-center rule) is built in
+        pytensor; the centers and element indices are build-time
+        constants.  Returns ``(N, n_planets)``, zero outside every
+        window and for every planet without epoch elements.
+        """
+        padded = pt.concatenate([pt.zeros((1,)), self.epoch_ttv.value])
+        cols = []
+        for p_idx in range(n_planets):
+            shift_p = pt.zeros_like(t)
+            for i, wins in self._epoch_windows_by_planet.get(
+                p_idx, {}
+            ).items():
+                rows = np.flatnonzero(np.asarray(inst_map) == i)
+                if rows.size == 0:
+                    continue
+                wins_sorted = sorted(wins)
+                centers = np.array([c for c, _k in wins_sorted])
+                # +1: index into ``padded``, whose 0th element is the
+                # outside-every-window zero shift.
+                elems = np.array(
+                    [k + 1 for _c, k in wins_sorted], dtype="int32"
+                )
+                t_r = t[rows]
+                centers_t = pt.as_tensor_variable(centers)
+                idx = (
+                    pt.clip(
+                        pt.searchsorted(centers_t, t_r),
+                        1,
+                        len(centers),
+                    )
+                    - 1
+                )
+                right = pt.clip(idx + 1, 0, len(centers) - 1)
+                nearest = pt.where(
+                    pt.lt(
+                        pt.abs(centers_t[right] - t_r),
+                        pt.abs(centers_t[idx] - t_r),
+                    ),
+                    right,
+                    idx,
+                )
+                inside = pt.le(
+                    pt.abs(t_r - centers_t[nearest]),
+                    self.epoch_window[i],
+                )
+                elem = pt.where(
+                    inside,
+                    pt.as_tensor_variable(elems)[nearest],
+                    0,
+                )
+                shift_p = pt.set_subtensor(shift_p[rows], padded[elem])
+            cols.append(shift_p)
+        return pt.stack(cols, axis=1)
 
     def _hint_baseline(self):
         """Push each light curve's median flux as a PRECEDENCE_DERIVED_DATA hint.
@@ -1239,6 +1484,22 @@ class Transit(Instrument):
         # Structurally gated: with no ttv: key anywhere the graph is
         # untouched (the numerics of this expression are pinned
         # bit-identical -- see the docstring).
+        # 1a'. Epoch-indexed TTV (ttv_epochs:): per-point, PER-PLANET
+        # clock shifts on an un-cut light curve.  Unlike 1a below this
+        # cannot shift the shared time axis -- planet b's epoch-n offset
+        # must not move planet c's model -- so the shift is gathered per
+        # planet here and applied to the sub-exposure grid's planet axis
+        # inside _planet_dips.  Points outside every window shift by the
+        # padded zero.  Built on the UNSHIFTED ``t`` (1a's whole-file
+        # shift is per-file-exclusive with ttv_epochs, so the two never
+        # compose on one file).  Structurally gated: with no ttv_epochs:
+        # key anywhere the graph is untouched.
+        epoch_shift_obs = None
+        if getattr(self, "_epoch_windows_by_planet", None):
+            epoch_shift_obs = self._epoch_shift_tensor(
+                t, inst_map, planets.n_elements
+            )  # (N, N_planets)
+
         if any(self.fitttv):
             t = t - self.ttv.value[inst_map_t]
 
@@ -1393,6 +1654,13 @@ class Transit(Instrument):
             ``t_sub`` the group's ``(n_g, k_g)`` sub-exposure times, ``rows``
             its row indices (numpy).  A tuple of ``(n_g, k_g)`` tensors."""
             t_grid = t_sub[:, :, None]  # (n_g, k_g, 1)
+            if epoch_shift_obs is not None:
+                # Per-planet clocks (ttv_epochs:): (n_g, 1, N_planets)
+                # broadcast over the node axis.  Every downstream
+                # consumer already broadcasts (n_g, k_g, 1) against
+                # (1, 1, N_planets), so a (n_g, k_g, N_planets) grid
+                # changes no shape after it.
+                t_grid = t_grid - epoch_shift_obs[rows][:, None, :]
             nets = []
 
             # Light-travel-time correction. The factor depends on WHICH
@@ -1839,7 +2107,9 @@ class Transit(Instrument):
                     -0.5 * pt.sqr(pt.mean(x) / sd),
                 )
 
-        if not any(self.fitttv):
+        if not any(self.fitttv) and not getattr(
+            self, "_epoch_elements", None
+        ):
             return
         for p_idx in range(planets.n_elements):
             sel = _family(self.fitttv, planets.names[p_idx])
@@ -1886,6 +2156,45 @@ class Transit(Instrument):
             sig1 = pt.maximum(pt.sqrt(s2 * XtX_inv[1, 1]), 1e-9)
             pm.Potential(
                 f"{self.prefix}.ttv.linear_ephemeris_penalty."
+                f"{planets.names[p_idx]}",
+                -0.5
+                * (
+                    pt.sqr(beta0 / sig0)
+                    + pt.sqr((beta1 - period_p) / sig1)
+                ),
+            )
+
+        # Epoch-indexed families (ttv_epochs:): the SAME linear-ephemeris
+        # penalty, with the integer epochs taken directly from the
+        # build-time walk instead of being inferred from file mid-times.
+        for p_idx in range(planets.n_elements):
+            fam = [
+                (k, e)
+                for k, e in enumerate(
+                    getattr(self, "_epoch_elements", []) or []
+                )
+                if e[1] == p_idx
+            ]
+            if not fam:
+                continue
+            idx = np.array([k for k, _e in fam], dtype=int)
+            epochs = np.array([e[2] for _k, e in fam], dtype=float)
+            ttv_sel = self.epoch_ttv.value[idx]
+            o_idx = int(planets.orbit_map[p_idx])
+            n_pts = len(fam)
+            X = np.column_stack([np.ones(n_pts), epochs])
+            XtX_inv = np.linalg.inv(X.T @ X)
+            C = XtX_inv @ X.T
+            period_p = orbits.period.value[o_idx]
+            y = epochs * period_p + ttv_sel
+            beta0 = pt.dot(pt.as_tensor_variable(C[0]), y)
+            beta1 = pt.dot(pt.as_tensor_variable(C[1]), y)
+            resid = y - (beta0 + beta1 * pt.as_tensor_variable(epochs))
+            s2 = pt.sum(pt.sqr(resid)) / (n_pts - 2.0)
+            sig0 = pt.maximum(pt.sqrt(s2 * XtX_inv[0, 0]), 1e-9)
+            sig1 = pt.maximum(pt.sqrt(s2 * XtX_inv[1, 1]), 1e-9)
+            pm.Potential(
+                f"{self.prefix}.epoch_ttv.linear_ephemeris_penalty."
                 f"{planets.names[p_idx]}",
                 -0.5
                 * (

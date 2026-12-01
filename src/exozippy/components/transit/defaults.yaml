@@ -134,6 +134,20 @@ transit:
     internal_unit: ""
     latex: "{\\rm T}\\delta{\\rm V}"
     description: "Transit Depth Variation (as an Rp/R* offset)"
+  epoch_ttv:
+    # Epoch-indexed TTV (the `ttv_epochs:` per-file key): one offset per
+    # OBSERVED TRANSIT of an un-cut light curve, element-owned by the
+    # file like detrend_coeffs (spelled transit.<file>.epoch_ttv_<k>).
+    # Same static backstop as ttv:, and the same linear-ephemeris
+    # penalty confines each family (see epoch_ttv.md).
+    lower: -10.0
+    upper: 10.0
+    initval: 0.0
+    init_scale: 0.0005
+    unit: "d"
+    internal_unit: "d"
+    latex: "{\\rm TTV}"
+    description: "Per-epoch Transit Timing Variation"
   detrend_coeffs:
     # THE RULE (review 3.14.10): the design matrix is WHITENED at ingestion
     # (Instrument._build_block_detrend), so it is dimensionless, and the
