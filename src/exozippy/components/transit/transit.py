@@ -62,6 +62,23 @@ class Transit(Instrument):
         self._light_travel_time_active = np.array(
             [bool(c.get("light_travel_time", True)) for c in self.config]
         )
+        # Per-file transit-variation flags (EXOFASTv2 TTV/TIV/TDELTAV):
+        # each opted-in light curve gets its own offset to the transit
+        # time / inclination / radius ratio, with identifiability
+        # potentials tying the family to the global solution (see
+        # _add_transit_variation_potentials).  A flag is False, True, or
+        # a PLANET NAME: the name attributes this file's offset to that
+        # planet's family for the penalties (EXOFASTv2's NTRANSITSxNPLANETS
+        # flag matrix, in per-file form) -- the offset itself still shifts
+        # the whole file's model, exactly as EXOFASTv2 applies
+        # transit[j].ttv to every planet of light curve j.  True means
+        # "every planet", which is unambiguous only for one planet
+        # (register_parameters warns otherwise, as mkss.pro does).
+        self.fitttv = [c.get("ttv", False) or False for c in self.config]
+        self.fittiv = [c.get("tiv", False) or False for c in self.config]
+        self.fittdeltav = [
+            c.get("tdeltav", False) or False for c in self.config
+        ]
         self._load_spline_config()
         self._load_dilution_config()
         self._load_ramp_config()
@@ -420,6 +437,52 @@ class Transit(Instrument):
                 "doc": (
                     "Deprecated and ignored; reference a band: block "
                     "instead (bands carry the filter identity)."
+                ),
+            },
+            {
+                "key": "ttv",
+                "kind": "option",
+                "accepts": [True, False],
+                "required": False,
+                "doc": (
+                    "Fit a transit-timing offset (days) for this light "
+                    "curve (EXOFASTv2 TTV). Default False (pinned at "
+                    "0); true attributes it to every planet (the "
+                    "single-planet case); a planet NAME attributes it "
+                    "to that planet's identifiability family (the "
+                    "EXOFASTv2 flag-matrix planet axis). Each family "
+                    "needs at least 3 transits; a per-family "
+                    "linear-ephemeris penalty ties it to the global "
+                    "tc/period, so only deviations from a straight "
+                    "line are free."
+                ),
+            },
+            {
+                "key": "tiv",
+                "kind": "option",
+                "accepts": [True, False],
+                "required": False,
+                "doc": (
+                    "Fit a transit inclination offset (radians) for this "
+                    "light curve (EXOFASTv2 TIV). Default False (pinned "
+                    "at 0); true or a planet NAME as for ttv. Each "
+                    "family needs at least 2 transits; a per-family "
+                    "zero-mean penalty keeps the global inclination "
+                    "identified."
+                ),
+            },
+            {
+                "key": "tdeltav",
+                "kind": "option",
+                "accepts": [True, False],
+                "required": False,
+                "doc": (
+                    "Fit a radius-ratio offset (added to Rp/R*, so a "
+                    "transit-depth variation; EXOFASTv2 TDELTAV) for "
+                    "this light curve. Default False (pinned at 0); "
+                    "true or a planet NAME as for ttv. Each family "
+                    "needs at least 2 transits; a per-family zero-mean "
+                    "penalty keeps the global radius ratio identified."
                 ),
             },
             cls._mask_config_schema(),
@@ -860,6 +923,72 @@ class Transit(Instrument):
         if self.total_detrend_cols > 0:
             self.manifest["detrend_coeffs"] = self._detrend_manifest_entry()
 
+        # Transit-variation offsets (EXOFASTv2 TTV/TIV/TDELTAV): opt-in per
+        # file; unselected files are pinned at 0 through the same
+        # pin_unselected channel as Band's thermal/reflect/ellipsoidal.
+        # The count floors are identifiability requirements, not style: the
+        # linear-ephemeris penalty needs a residual dof (3 points, 2
+        # coefficients) and the zero-mean penalties need a measurable
+        # scatter (2 points) -- below that the family is pure degeneracy
+        # with the global parameter. EXOFASTv2 enforces the same floors.
+        planet_names = list(getattr(system.planet, "names", []) or [])
+        for name, flags, floor in (
+            ("ttv", self.fitttv, 3),
+            ("tiv", self.fittiv, 2),
+            ("tdeltav", self.fittdeltav, 2),
+        ):
+            selected = [i for i, on in enumerate(flags) if on]
+            if not selected:
+                continue
+            bad = sorted(
+                {
+                    flags[i]
+                    for i in selected
+                    if flags[i] is not True
+                    and flags[i] not in planet_names
+                }
+            )
+            if bad:
+                raise ValueError(
+                    f"[{self.prefix}] {name}: value(s) {bad} name no "
+                    f"planet block; use true (every planet) or one of "
+                    f"{planet_names}."
+                )
+            if len(planet_names) > 1 and any(
+                flags[i] is True for i in selected
+            ):
+                # EXOFASTv2's mkss.pro warning, verbatim in spirit: a
+                # per-file offset shifts the whole file's model, but the
+                # PENALTY families are per planet, and `true` enrolls the
+                # file in every planet's family.
+                logger.warning(
+                    f"[{self.prefix}] {name}: true on a "
+                    f"{len(planet_names)}-planet system enrolls those "
+                    f"files in EVERY planet's identifiability family -- "
+                    f"unlikely to be what you want; attribute each file "
+                    f"to its planet ({name}: <planet name>)."
+                )
+            # The identifiability floors are per planet FAMILY (the
+            # penalty that needs them is): a linear-ephemeris fit needs a
+            # residual dof (3 points, 2 coefficients), a zero-mean
+            # penalty a measurable scatter (2).  EXOFASTv2 enforces the
+            # same floors per planet.
+            for p_idx, pname in enumerate(planet_names):
+                fam = [
+                    i
+                    for i in selected
+                    if flags[i] is True or flags[i] == pname
+                ]
+                if fam and len(fam) < floor:
+                    raise ValueError(
+                        f"[{self.prefix}] {name}: planet '{pname}' has "
+                        f"{len(fam)} attributed light curve(s) "
+                        f"({[self.names[i] for i in fam]}), but needs "
+                        f"at least {floor} to be identifiable against "
+                        f"the global parameter."
+                    )
+            self.manifest[name] = pin_unselected(self.n_elements, selected)
+
         # Limb darkening comes from the Band component; map each
         # instrument (and each observation) to its band. A transit model
         # cannot be computed without LD, so a missing/unknown band
@@ -1103,6 +1232,16 @@ class Transit(Instrument):
         baseline_obs = self.baseline.value[inst_map_t]  # (N,)
         lc_model = pt.ones_like(baseline_obs)
 
+        # 1a. Transit timing variation (EXOFASTv2 TTV): shift each opted-in
+        # file's clock by its own offset before ANY orbital phase is
+        # computed -- equivalent to EXOFASTv2's tp + ttv, applied uniformly
+        # so every phase-dependent term stays on one time base.
+        # Structurally gated: with no ttv: key anywhere the graph is
+        # untouched (the numerics of this expression are pinned
+        # bit-identical -- see the docstring).
+        if any(self.fitttv):
+            t = t - self.ttv.value[inst_map_t]
+
         # 1b. Per-planet orbital vectors, gathered onto the planet index.
         ecc_p = orbits.ecc.value[planets.orbit_map]  # (N_planets,)
         inc_p = orbits.inc.value[planets.orbit_map]
@@ -1134,6 +1273,16 @@ class Transit(Instrument):
         a_rstar = ar_p[None, None, :]
         sin_i = pt.sin(inc)
         cos_i = pt.cos(inc)
+
+        # Transit inclination variation (EXOFASTv2 TIV: i + tiv per light
+        # curve, exofast_chi2v2.pro l.1470).  Prepared flat per observation
+        # here; the group loop gathers its own rows.  The LTT retardation
+        # below keeps the BASE sin_i: the Roemer delay changes by ~a/c *
+        # O(tiv) -- milliseconds of a millisecond -- and EXOFASTv2's
+        # target2bjd makes the same base-geometry choice.
+        tiv_obs = (
+            self.tiv.value[inst_map_t] if any(self.fittiv) else None
+        )  # (N,) or None
 
         # 2b. Light-travel-time (Roemer delay) inputs -- per-file gating via
         # ltt_active (self._light_travel_time_active, forced off when the
@@ -1343,11 +1492,21 @@ class Transit(Instrument):
             sin_wf = terms.sinwf
             cos_wf = terms.coswf
 
+            # Per-group inclination with this group's TIV offsets folded
+            # in (i + tiv, EXOFASTv2 l.1470); the untouched else-branch
+            # keeps the no-TIV graph bit-identical.
+            if tiv_obs is not None:
+                inc_g = inc + tiv_obs[rows][:, None, None]
+                sin_i_g = pt.sin(inc_g)
+                cos_i_g = pt.cos(inc_g)
+            else:
+                sin_i_g, cos_i_g = sin_i, cos_i
+
             # (n_g, k_g, N_planets)
             b = pt.sqrt(
-                pt.sqr(r_norm * cos_wf) + pt.sqr(r_norm * sin_wf * cos_i)
+                pt.sqr(r_norm * cos_wf) + pt.sqr(r_norm * sin_wf * cos_i_g)
             )
-            Z = r_norm * sin_wf * sin_i
+            Z = r_norm * sin_wf * sin_i_g
 
             u1_mapped = band.u1.value[obs_band_map[rows]]  # (n_g,)
             if "u2" in band.manifest:
@@ -1379,6 +1538,15 @@ class Transit(Instrument):
                     :, :, p_idx
                 ]  # (n_g, k_g) line-of-sight coord (+ = planet in front of star)
                 r_p = planets.p.value[p_idx]  # scalar R_p/R_*
+                # Transit depth variation (EXOFASTv2 TDELTAV: p + tdeltav
+                # per light curve, exofast_chi2v2.pro l.1476).  (n_g, 1)
+                # broadcasts over the sub-exposure axis wherever the
+                # scalar did; gated so the no-TDELTAV graph is untouched.
+                if any(self.fittdeltav):
+                    r_p = (
+                        r_p
+                        + self.tdeltav.value[inst_map[rows]][:, None]
+                    )
 
                 # Limb-darkened flux fraction: 1.0 off-disk, <1.0 during transit.
                 # u1/u2_mapped are (n_g,); add the sub-exposure axis so they
@@ -1609,6 +1777,139 @@ class Transit(Instrument):
         (ramp_obs,) = self.smear(_ramp_nodes, t, blocks)
         return ramp_obs
 
+    def _add_transit_variation_potentials(self, system):
+        """The EXOFASTv2 identifiability penalties for TTV/TIV/TDELTAV,
+        ported 1:1 from exofast_chi2v2.pro (l.1636-1704).
+
+        The offsets are exactly degenerate with the global parameters they
+        perturb (tc/period, inc, p), so each family carries a chi^2
+        penalty that pins the degenerate directions:
+
+        * tdeltav, tiv: ``chi2 += (mean(x)/stdev(x))^2`` over the opted-in
+          light curves -- a zero-mean constraint whose width is the
+          family's own scatter.
+        * ttv: fit ``epochs*P + ttv`` to a straight line in epoch (the
+          epochs are integers fixed at graph-build time from each file's
+          mid-time and the starting ephemeris, exactly EXOFASTv2's
+          ``ss.epochs``) and penalize the intercept against 0 and the
+          slope against the sampled period, each scaled by the fit's own
+          coefficient uncertainty (poly_fit's ``sigma``, floored at
+          1e-18).  Only deviations from a linear ephemeris are free; a
+          common shift or drift is charged to tc/period instead.
+
+        Every penalty is evaluated per planet FAMILY -- the files whose
+        flag is ``true`` or names that planet (EXOFASTv2's
+        NTRANSITSxNPLANETS flag matrix, whose per-planet ``good`` lists
+        drive exactly these penalties).  The per-file offsets themselves
+        are shared by every planet in that light curve (as in the model
+        above).
+
+        stdev/poly_fit sigmas are Bessel-corrected (ddof=1 / the standard
+        (n-2) residual variance), as in IDL.
+        """
+        planets = system.planet
+        orbits = system.orbit
+
+        def _family(flags, pname):
+            return [
+                i
+                for i, on in enumerate(flags)
+                if on and (on is True or on == pname)
+            ]
+
+        for name, flags in (
+            ("tdeltav", self.fittdeltav),
+            ("tiv", self.fittiv),
+        ):
+            if not any(flags):
+                continue
+            for p_idx, pname in enumerate(planets.names):
+                sel = _family(flags, pname)
+                if not sel:
+                    continue
+                x = getattr(self, name).value[np.asarray(sel, dtype=int)]
+                n_sel = len(sel)
+                # IDL stdev: sqrt(sum((x-mean)^2)/(n-1))
+                sd = pt.sqrt(
+                    pt.sum(pt.sqr(x - pt.mean(x))) / (n_sel - 1.0)
+                )
+                sd = pt.maximum(sd, 1e-18)
+                pm.Potential(
+                    f"{self.prefix}.{name}.zero_mean_penalty.{pname}",
+                    -0.5 * pt.sqr(pt.mean(x) / sd),
+                )
+
+        if not any(self.fitttv):
+            return
+        for p_idx in range(planets.n_elements):
+            sel = _family(self.fitttv, planets.names[p_idx])
+            if not sel:
+                continue
+            ttv_sel = self.ttv.value[np.asarray(sel, dtype=int)]
+            # Each attributed file's mid-time, at graph-build time.
+            tmid = np.array(
+                [
+                    0.5
+                    * (
+                        self.time[self.rows(i)].min()
+                        + self.time[self.rows(i)].max()
+                    )
+                    for i in sel
+                ]
+            )
+            o_idx = int(planets.orbit_map[p_idx])
+            # Starting ephemeris for the INTEGER epochs only (EXOFASTv2
+            # fixes ss.epochs the same way); the penalty itself uses the
+            # sampled period tensor.
+            tc0, per0 = self._resolve_ephemeris_initvals(system, o_idx)
+            epochs = np.round((tmid - tc0) / per0)
+            n_pts = len(sel)
+            # poly_fit(epochs, y, 1) closed form; the design is constant,
+            # so its pseudo-inverse and covariance diagonal are numpy.
+            X = np.column_stack([np.ones(n_pts), epochs])
+            XtX_inv = np.linalg.inv(X.T @ X)
+            C = XtX_inv @ X.T  # (2, n_pts): beta = C @ y
+            period_p = orbits.period.value[o_idx]
+            y = epochs * period_p + ttv_sel
+            beta0 = pt.dot(pt.as_tensor_variable(C[0]), y)
+            beta1 = pt.dot(pt.as_tensor_variable(C[1]), y)
+            resid = y - (beta0 + beta1 * pt.as_tensor_variable(epochs))
+            s2 = pt.sum(pt.sqr(resid)) / (n_pts - 2.0)
+            # Sigma floor: EXOFASTv2 uses 1e-18, but at ttv = 0 exactly the
+            # fit is exactly collinear and beta0/resid are pure float64
+            # roundoff (~1e-16 d) -- dividing that by 1e-18 manufactures a
+            # huge penalty out of nothing at the very point the penalty
+            # should vanish. 1e-9 d (~0.1 ms) is still orders of magnitude
+            # below any photometric timing precision, so for a real ttv
+            # scatter the two floors are indistinguishable.
+            sig0 = pt.maximum(pt.sqrt(s2 * XtX_inv[0, 0]), 1e-9)
+            sig1 = pt.maximum(pt.sqrt(s2 * XtX_inv[1, 1]), 1e-9)
+            pm.Potential(
+                f"{self.prefix}.ttv.linear_ephemeris_penalty."
+                f"{planets.names[p_idx]}",
+                -0.5
+                * (
+                    pt.sqr(beta0 / sig0)
+                    + pt.sqr((beta1 - period_p) / sig1)
+                ),
+            )
+
+    def _resolve_ephemeris_initvals(self, system, o_idx):
+        """Starting (tc, period) for orbit ``o_idx``, for the fixed integer
+        epochs of the ttv penalty (mirrors dopptom's initval resolution)."""
+        cm = self.config_manager
+        names = system.orbit.names
+        shape = (len(names),)
+        tc0 = np.atleast_1d(
+            cm.resolve("orbit", "tc", shape=shape, names=names)["initval"]
+        )[o_idx]
+        per0 = np.atleast_1d(
+            cm.resolve("orbit", "period", shape=shape, names=names)[
+                "initval"
+            ]
+        )[o_idx]
+        return float(tc0), float(per0)
+
     def _data_blocks(self):
         """The data's own row blocks, ``[(i, rows_i), ...]`` in file order.
 
@@ -1684,6 +1985,10 @@ class Transit(Instrument):
             observed=flux,
             system=system,
         )
+
+        # Transit-variation identifiability penalties (EXOFASTv2
+        # exofast_chi2v2.pro l.1636-1704, 1:1).
+        self._add_transit_variation_potentials(system)
 
         # Modeling-draft prose for the transit model itself (the shared
         # data/noise sentences came from the dispatcher above).  The same
@@ -2042,10 +2347,23 @@ class Transit(Instrument):
         P_ref = self._point_value(point, system.orbit.period, o_idx)
         tc_ref = self._point_value(point, system.orbit.tc, o_idx)
 
+        # Per-file TTV: fold about THIS file's own transit time
+        # (tc + nP + ttv_i), EXOFASTv2's /ttv convention.  Folding on the
+        # bare linear ephemeris puts the dip at phase ttv_i/P -- outside
+        # the +-t14 zoom for day-level TTVs (Kepler-9), so the panel
+        # showed only baseline.  The model grid is evaluated at absolute
+        # times (\_lc_model applies its own t - ttv_i inside), so the
+        # same shift aligns its dip at phase 0 too.
+        ttv_i = 0.0
+        if getattr(self, "fitttv", None) is not None and self.fitttv[i]:
+            ttv_i = float(self._point_value(point, self.ttv, i))
+
         t_model = np.linspace(
             tc_ref - 0.5 * P_ref, tc_ref + 0.5 * P_ref, self._PLOT_GRID_N
         ).astype(np.float64)
-        phase_model = ((t_model - tc_ref) / P_ref + 0.5) % 1.0 - 0.5
+        phase_model = (
+            (t_model - ttv_i - tc_ref) / P_ref + 0.5
+        ) % 1.0 - 0.5
         time_from_center_model = phase_model * P_ref
         sort_m = np.argsort(phase_model)
 
@@ -2072,7 +2390,9 @@ class Transit(Instrument):
             - other_terms * ramp_rows
             - shared["extra_signals"][rows]
         ) / norm
-        data_phases = ((self.time[rows] - tc_ref) / P_ref + 0.5) % 1.0 - 0.5
+        data_phases = (
+            (self.time[rows] - ttv_i - tc_ref) / P_ref + 0.5
+        ) % 1.0 - 0.5
 
         return {
             "P_ref": P_ref,
@@ -2293,6 +2613,20 @@ class Transit(Instrument):
             summary_rows = self.summary_rows(system)
             for p_idx in range(planets.n_elements):
                 for i in range(self.n_elements):
+                    # A per-transit segment attributed to another planet
+                    # (ttv: <name>) contains no transit of THIS planet by
+                    # construction -- its panel would be an empty axes
+                    # pair (half of a Kepler-9-style run's phased PDFs).
+                    flag = (
+                        self.fitttv[i]
+                        if getattr(self, "fitttv", None) is not None
+                        else False
+                    )
+                    if (
+                        isinstance(flag, str)
+                        and flag != planets.names[p_idx]
+                    ):
+                        continue
                     # A failed prep skips this panel, exactly as the old
                     # hand-drawn loop skipped its figure.
                     try:

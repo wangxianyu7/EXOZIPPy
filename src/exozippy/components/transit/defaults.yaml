@@ -89,6 +89,51 @@ transit:
     init_scale: 0.005
     unit: ""
     internal_unit: ""
+  # Transit-variation offsets (EXOFASTv2 TTV/TIV/TDELTAV): per light curve,
+  # opt-in via the per-file `ttv:`/`tiv:`/`tdeltav:` config keys; files that
+  # do not opt in are pinned at 0 (Transit.register_parameters).  The
+  # identifiability penalties live in Transit build_likelihood: the ttv
+  # family is tied to the linear ephemeris (only deviations from a straight
+  # line in epoch are free), tiv/tdeltav to zero mean.
+  ttv:
+    # +-10 d: a static backstop only.  The EXOFASTv2 bound of half a
+    # period cannot be written here (the period is a sampled parameter),
+    # and user bounds may only be TIGHTENED -- so the default must admit
+    # the largest physical TTVs on record (resonant systems like
+    # Kepler-9 accumulate day-level O-C over a mission).  The
+    # linear-ephemeris penalty is what actually confines the family.
+    lower: -10.0
+    upper: 10.0
+    initval: 0.0
+    init_scale: 0.0005
+    unit: "d"
+    internal_unit: "d"
+    latex: "{\\rm TTV}"
+    description: "Transit Timing Variation"
+  tiv:
+    # Offset added to the orbital inclination for this light curve
+    # (radians, matching orbit.inc's internal unit): nodal precession
+    # shows up as a slow duration change.
+    lower: -0.5
+    upper: 0.5
+    initval: 0.0
+    init_scale: 0.0005
+    unit: "rad"
+    internal_unit: "rad"
+    latex: "{\\rm T}i{\\rm V}"
+    description: "Transit Inclination Variation"
+  tdeltav:
+    # Offset added to the radius ratio Rp/R* for this light curve (the
+    # transit-DEPTH variation delta = (Rp/R*)^2): starspots, unmodeled
+    # dilution, or genuine depth changes.
+    lower: -0.5
+    upper: 0.5
+    initval: 0.0
+    init_scale: 0.0005
+    unit: ""
+    internal_unit: ""
+    latex: "{\\rm T}\\delta{\\rm V}"
+    description: "Transit Depth Variation (as an Rp/R* offset)"
   detrend_coeffs:
     # THE RULE (review 3.14.10): the design matrix is WHITENED at ingestion
     # (Instrument._build_block_detrend), so it is dimensionless, and the
