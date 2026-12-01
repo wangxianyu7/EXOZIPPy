@@ -207,6 +207,11 @@ def render_document(
     stem = basename[: -len(".tex")] if basename.endswith(".tex") else basename
     lines = [_HEADER.format(basename=basename, stem=stem)]
     lines.append(r"\documentclass[twocolumn]{aastex701}")
+    # One figure per light curve: a many-transit fit (27 files = 54 phased
+    # plots) overruns LaTeX's ~18-slot float queue mid-document and every
+    # float after it is lost.  \extrafloats is a LaTeX2e kernel command
+    # (2015+), not a package, so the aastex701-only preamble rule holds.
+    lines.append(r"\extrafloats{" + str(max(100, 2 * len(figures))) + "}")
     if var_stem:
         # The \providecommand set: every \ez... macro the table (and any
         # prose that cites a fitted value) resolves against.

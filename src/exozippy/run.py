@@ -172,6 +172,7 @@ KNOWN_SAMPLER_KEYS = {
     "start_dispersion",
     "tune_forecast",
     "tune_forecast_after",
+    "dense_mass",
 }
 
 
@@ -487,6 +488,13 @@ METHOD_ONLY_SAMPLER_KEYS = {
     # pymc.sampling.jax.sample_jax_nuts only.
     "chain_method": _JAX_METHODS,
     "jitter": _JAX_METHODS,
+    # numpyro-only: full-rank mass-matrix adaptation (numpyro NUTS's
+    # `dense_mass`).  A diagonal metric cannot follow the near-linear soft
+    # degeneracies that per-file offset families create (TTV family <->
+    # tc/period), and those directions are where such fits stop mixing.
+    # blackjax spells its metric differently, so the key is not forwarded
+    # there.
+    "dense_mass": ("numpyro",),
     # samplers/nested.py only.
     "nested_backend": ("nested",),
     "nlive": ("nested",),
@@ -1669,6 +1677,11 @@ def _run_fit(config, gui, user_params=None):
                 # with 'measure_scales: false' the preliminary scales bring
                 # it right back -- so the default stays off.  Opt back in
                 # with 'jitter: true'.
+                nuts_kwargs = None
+                if method == "numpyro" and sampler_cfg.get(
+                    "dense_mass", False
+                ):
+                    nuts_kwargs = {"dense_mass": True}
                 idata = sample_jax_nuts(
                     draws=draws,
                     tune=tune,
@@ -1678,6 +1691,7 @@ def _run_fit(config, gui, user_params=None):
                     chain_method=chain_method,
                     nuts_sampler=method,
                     random_seed=seed,
+                    nuts_kwargs=nuts_kwargs,
                 )
             elif method == "nutpie":
                 # No start is passed, and here that FIXES the branch rather
@@ -4017,6 +4031,43 @@ def save_multipage_trace(
             gc.collect()
 
 
+def _split_oversized_specs(dataset, specs, rows_per_page):
+    """Split a vector variable spanning more rows than fit on one page.
+
+    _chunk_by_rows paginates BETWEEN specs only, so a vector variable with
+    more elements than rows_per_page lands whole on a single page; past 20
+    rows that page asks plot_trace_dist for more than arviz_plots'
+    rcParams['plot.max_subplots'] (40, at two panels per row) and the call
+    raises, killing the PDF and the rest of wrap-up (a 27-transit TTV fit
+    is what first did).  Oversized specs are regrouped here into coords
+    selections of at most rows_per_page elements each, which _chunk_by_rows
+    already places one per page.  Only a 1-D labelled dimension can be
+    coords-selected; an oversized spec shaped any other way passes through
+    unchanged (no EXOZIPPy Parameter is shaped that way).
+    """
+    step = max(1, rows_per_page)
+    out = []
+    for name, coords, r in specs:
+        if r <= step or name not in dataset.data_vars:
+            out.append((name, coords, r))
+            continue
+        da = dataset[name]
+        extra = [d for d in da.dims if d not in ("chain", "draw")]
+        if len(extra) != 1 or extra[0] not in da.coords:
+            out.append((name, coords, r))
+            continue
+        dim = extra[0]
+        kept = (
+            list(coords[dim])
+            if coords is not None
+            else list(np.asarray(da.coords[dim].values))
+        )
+        for start in range(0, len(kept), step):
+            part = kept[start : start + step]
+            out.append((name, {dim: part}, len(part)))
+    return out
+
+
 def _trace_page_figures(idata, var_names, rows_per_page, group, title_fn):
     """Yield one figure per page, ArviZ pages first then annotated ones.
 
@@ -4026,6 +4077,7 @@ def _trace_page_figures(idata, var_names, rows_per_page, group, title_fn):
     identity and the ArviZ call is exactly the one made before this existed.
     """
     specs, degenerate = _split_degenerate_vars(idata, var_names, group=group)
+    specs = _split_oversized_specs(idata[group], specs, rows_per_page)
 
     page_num = 0
     for chunk, n_rows in _chunk_by_rows(specs, rows_per_page):
