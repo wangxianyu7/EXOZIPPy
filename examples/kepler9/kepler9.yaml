@@ -1,0 +1,74 @@
+run: {name: kepler9}
+prefix: fitresults/Kepler-9
+star:
+- {name: A, mist: false}
+planet:
+- {name: b}
+- {name: c}
+orbit:
+- name: b
+  primary: [A]
+  companion: [b]
+- name: c
+  primary: [A]
+  companion: [c]
+band:
+- {name: Kepler, filter: Kepler}
+transit:
+- {name: b0173, file: seg_b0173.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0270, file: seg_b0270.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0366, file: seg_b0366.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0443, file: seg_b0443.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0520, file: seg_b0520.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0597, file: seg_b0597.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0713, file: seg_b0713.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0790, file: seg_b0790.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0867, file: seg_b0867.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b0944, file: seg_b0944.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b1040, file: seg_b1040.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b1155, file: seg_b1155.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b1232, file: seg_b1232.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b1309, file: seg_b1309.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b1444, file: seg_b1444.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: b1521, file: seg_b1521.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: b, tiv: b}
+- {name: c1120, file: seg_c1120.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1159, file: seg_c1159.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1198, file: seg_c1198.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1237, file: seg_c1237.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1277, file: seg_c1277.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1316, file: seg_c1316.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1355, file: seg_c1355.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1394, file: seg_c1394.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1433, file: seg_c1433.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1472, file: seg_c1472.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+- {name: c1511, file: seg_c1511.dat, band: Kepler, exptime_s: 1765.46, ninterp: 10,
+  ttv: c, tiv: c}
+parameter_file: kepler9.params.yaml
+sampler: {method: numpyro, tune: 3000, draws: 5000, chains: 4, cores: 4, jitter: true,
+  target_accept: 0.95, dense_mass: true, recompute_trace: true}
